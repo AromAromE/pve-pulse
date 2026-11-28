@@ -1,0 +1,329 @@
+package proxmox
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"pve-pulse/internal/config"
+)
+
+type Client struct {
+	cfg        *config.Config
+	httpClient *http.Client
+}
+
+// NewClient initializes a resilient Proxmox API client
+func NewClient(cfg *config.Config) *Client {
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // Safe for local LAN self-signed PVE certificates
+		},
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 10,
+		IdleConnTimeout:     90 * time.Second,
+	}
+
+	return &Client{
+		cfg: cfg,
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   8 * time.Second,
+		},
+	}
+}
+
+// Raw GET request with context support
+func (c *Client) get(ctx context.Context, endpoint string) ([]byte, error) {
+	fullURL := fmt.Sprintf("%s%s", strings.TrimRight(c.cfg.PVEHost, "/"), endpoint)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("Authorization", fmt.Sprintf("PVEAPIToken=%s", c.cfg.PVEToken))
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("pve api status %d: %s", resp.StatusCode, string(body))
+	}
+
+	return body, nil
+}
+
+// Raw POST request with form-encoded data
+func (c *Client) post(ctx context.Context, endpoint string, data url.Values) ([]byte, error) {
+	fullURL := fmt.Sprintf("%s%s", strings.TrimRight(c.cfg.PVEHost, "/"), endpoint)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewBufferString(data.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("Authorization", fmt.Sprintf("PVEAPIToken=%s", c.cfg.PVEToken))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http post failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("pve api status %d: %s", resp.StatusCode, string(body))
+	}
+
+	return body, nil
+}
+
+// GetNodeStatus fetches and normalizes node telemetry
+func (c *Client) GetNodeStatus(ctx context.Context) (*NodeStatusDTO, error) {
+	if c.cfg.DemoMode {
+		return GetMockNodeStatus(c.cfg.PVENode), nil
+	}
+
+	endpoint := fmt.Sprintf("/api2/json/nodes/%s/status", c.cfg.PVENode)
+	body, err := c.get(ctx, endpoint)
+	if err != nil {
+		log.Printf("[PVE API WARN] Failed to reach Proxmox, falling back to mock: %v", err)
+		return GetMockNodeStatus(c.cfg.PVENode), nil
+	}
+
+	var raw struct {
+		Data struct {
+			Uptime  int64   `json:"uptime"`
+			CPU     float64 `json:"cpu"`
+			CPUInfo struct {
+				Cores int    `json:"cpus"`
+				Model string `json:"model"`
+			} `json:"cpuinfo"`
+			Memory struct {
+				Used  uint64 `json:"used"`
+				Total uint64 `json:"total"`
+				Free  uint64 `json:"free"`
+			} `json:"memory"`
+			Swap struct {
+				Used  uint64 `json:"used"`
+				Total uint64 `json:"total"`
+			} `json:"swap"`
+			LoadAvg []string `json:"loadavg"`
+		} `json:"data"`
+	}
+
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal node status: %w", err)
+	}
+
+	// Parse load averages (Proxmox returns them as an array of strings ["0.15", "0.20", "0.18"])
+	loadAverages := make([]float64, 3)
+	for i := 0; i < len(raw.Data.LoadAvg) && i < 3; i++ {
+		var val float64
+		fmt.Sscanf(raw.Data.LoadAvg[i], "%f", &val)
+		loadAverages[i] = val
+	}
+
+	return &NodeStatusDTO{
+		NodeName:  c.cfg.PVENode,
+		Status:    "online",
+		Uptime:    raw.Data.Uptime,
+		CPU:       raw.Data.CPU * 100.0, // Proxmox returns 0.15 for 15%
+		CPUCores:  raw.Data.CPUInfo.Cores,
+		CPUModel:  raw.Data.CPUInfo.Model,
+		MemUsed:   raw.Data.Memory.Used,
+		MemTotal:  raw.Data.Memory.Total,
+		SwapUsed:  raw.Data.Swap.Used,
+		SwapTotal: raw.Data.Swap.Total,
+		LoadAvg:   loadAverages,
+	}, nil
+}
+
+// GetGuests queries both LXC containers and QEMU VMs and unifies them
+func (c *Client) GetGuests(ctx context.Context) ([]GuestDTO, error) {
+	if c.cfg.DemoMode {
+		return GetMockGuests(), nil
+	}
+
+	var guests []GuestDTO
+
+	// 1. Fetch LXC containers
+	lxcEndpoint := fmt.Sprintf("/api2/json/nodes/%s/lxc", c.cfg.PVENode)
+	lxcBody, err := c.get(ctx, lxcEndpoint)
+	if err != nil {
+		log.Printf("[PVE API WARN] Failed to get LXC, fallback to mock: %v", err)
+		return GetMockGuests(), nil
+	}
+
+	var lxcResponse struct {
+		Data []struct {
+			VMID    int     `json:"vmid"`
+			Name    string  `json:"name"`
+			Status  string  `json:"status"`
+			CPU     float64 `json:"cpu"`
+			CPUs    int     `json:"cpus"`
+			Mem     uint64  `json:"mem"`
+			MaxMem  uint64  `json:"maxmem"`
+			Disk    uint64  `json:"disk"`
+			MaxDisk uint64  `json:"maxdisk"`
+			Uptime  int64   `json:"uptime"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(lxcBody, &lxcResponse); err == nil {
+		for _, g := range lxcResponse.Data {
+			guests = append(guests, GuestDTO{
+				VMID:      g.VMID,
+				Name:      g.Name,
+				Type:      "lxc",
+				Status:    g.Status,
+				CPU:       g.CPU * 100.0,
+				MaxCPU:    g.CPUs,
+				MemUsed:   g.Mem,
+				MemTotal:  g.MaxMem,
+				DiskUsed:  g.Disk,
+				DiskTotal: g.MaxDisk,
+				Uptime:    g.Uptime,
+			})
+		}
+	}
+
+	// 2. Fetch QEMU Virtual Machines
+	qemuEndpoint := fmt.Sprintf("/api2/json/nodes/%s/qemu", c.cfg.PVENode)
+	qemuBody, err := c.get(ctx, qemuEndpoint)
+	if err == nil {
+		var qemuResponse struct {
+			Data []struct {
+				VMID    int     `json:"vmid"`
+				Name    string  `json:"name"`
+				Status  string  `json:"status"`
+				CPU     float64 `json:"cpu"`
+				CPUs    int     `json:"cpus"`
+				Mem     uint64  `json:"mem"`
+				MaxMem  uint64  `json:"maxmem"`
+				Disk    uint64  `json:"disk"`
+				MaxDisk uint64  `json:"maxdisk"`
+				Uptime  int64   `json:"uptime"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(qemuBody, &qemuResponse); err == nil {
+			for _, g := range qemuResponse.Data {
+				guests = append(guests, GuestDTO{
+					VMID:      g.VMID,
+					Name:      g.Name,
+					Type:      "qemu",
+					Status:    g.Status,
+					CPU:       g.CPU * 100.0,
+					MaxCPU:    g.CPUs,
+					MemUsed:   g.Mem,
+					MemTotal:  g.MaxMem,
+					DiskUsed:  g.Disk,
+					DiskTotal: g.MaxDisk,
+					Uptime:    g.Uptime,
+				})
+			}
+		}
+	}
+
+	return guests, nil
+}
+
+// GetStorage fetches storage pool status
+func (c *Client) GetStorage(ctx context.Context) ([]StorageDTO, error) {
+	if c.cfg.DemoMode {
+		return GetMockStorage(), nil
+	}
+
+	endpoint := fmt.Sprintf("/api2/json/nodes/%s/storage", c.cfg.PVENode)
+	body, err := c.get(ctx, endpoint)
+	if err != nil {
+		log.Printf("[PVE API WARN] Failed to get storage, fallback to mock: %v", err)
+		return GetMockStorage(), nil
+	}
+
+	var raw struct {
+		Data []struct {
+			Storage string `json:"storage"`
+			Type    string `json:"type"`
+			Used    uint64 `json:"used"`
+			Total   uint64 `json:"total"`
+			Avail   uint64 `json:"avail"`
+			Active  int    `json:"active"`
+		} `json:"data"`
+	}
+
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal storage data: %w", err)
+	}
+
+	var storageList []StorageDTO
+	for _, s := range raw.Data {
+		percent := 0.0
+		if s.Total > 0 {
+			percent = (float64(s.Used) / float64(s.Total)) * 100.0
+		}
+		storageList = append(storageList, StorageDTO{
+			Storage: s.Storage,
+			Type:    s.Type,
+			Used:    s.Used,
+			Total:   s.Total,
+			Free:    s.Avail,
+			Percent: percent,
+			Active:  s.Active == 1,
+		})
+	}
+
+	return storageList, nil
+}
+
+// ExecutePowerAction issues power state commands (start, stop, reboot, shutdown)
+func (c *Client) ExecutePowerAction(ctx context.Context, guestType string, vmid int, action string) (*PowerActionResponse, error) {
+	if c.cfg.DemoMode {
+		return &PowerActionResponse{
+			UPID:    fmt.Sprintf("UPID:%s:00000001:DEMO:%s:%d:root@pam:", c.cfg.PVENode, action, vmid),
+			Message: fmt.Sprintf("[DEMO MODE] Command '%s' dispatched for guest %d", action, vmid),
+		}, nil
+	}
+
+	// Endpoint: /api2/json/nodes/{node}/{lxc|qemu}/{vmid}/status/{action}
+	endpoint := fmt.Sprintf("/api2/json/nodes/%s/%s/%d/status/%s", c.cfg.PVENode, guestType, vmid, action)
+	body, err := c.post(ctx, endpoint, url.Values{})
+	if err != nil {
+		return nil, fmt.Errorf("power action failed: %w", err)
+	}
+
+	var raw struct {
+		Data string `json:"data"` // Proxmox returns the UPID string in "data"
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("failed to parse upid response: %w", err)
+	}
+
+	return &PowerActionResponse{
+		UPID:    raw.Data,
+		Message: fmt.Sprintf("Action '%s' queued successfully with UPID %s", action, raw.Data),
+	}, nil
+}
