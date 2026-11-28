@@ -3,6 +3,9 @@ package main
 import (
 	"log"
 	"net/http"
+	"os"
+
+	"github.com/gin-gonic/gin"
 
 	"pve-pulse/internal/api"
 	"pve-pulse/internal/cache"
@@ -14,6 +17,12 @@ func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("❌ Startup failed: %v", err)
+	}
+
+	// Debug mode prints the route table and per-request logs; release mode is
+	// what you want in the container. An explicit GIN_MODE wins either way.
+	if os.Getenv("GIN_MODE") == "" {
+		gin.SetMode(gin.ReleaseMode)
 	}
 
 	log.Printf("🚀 Config loaded successfully!")
