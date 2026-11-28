@@ -1,0 +1,16 @@
+# Secrets: never commit a real token.
+.env
+
+# Local build artifacts
+pve-pulse
+pve-pulse.exe
+/dist/
+*.exe
+*.test
+*.out
+tmp/
+
+# Editor / OS noise
+.vscode/
+.idea/
+.DS_Store
