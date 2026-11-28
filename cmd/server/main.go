@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"pve-pulse/internal/api"
+	"pve-pulse/internal/cache"
 	"pve-pulse/internal/config"
 	"pve-pulse/internal/proxmox"
 )
@@ -22,7 +23,8 @@ func main() {
 	log.Printf("• Demo Mode: %t", cfg.DemoMode)
 
 	pve := proxmox.NewClient(cfg)
-	handler := api.NewHandler(cfg, pve)
+	telemetryCache := cache.New()
+	handler := api.NewHandler(cfg, pve, telemetryCache)
 
 	srv := &http.Server{
 		Addr:    ":" + cfg.Port,
