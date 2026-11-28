@@ -2,8 +2,11 @@ package main
 
 import (
 	"log"
+	"net/http"
 
+	"pve-pulse/internal/api"
 	"pve-pulse/internal/config"
+	"pve-pulse/internal/proxmox"
 )
 
 func main() {
@@ -17,4 +20,17 @@ func main() {
 	log.Printf("• Node: %s", cfg.PVENode)
 	log.Printf("• Cache TTL: %v", cfg.CacheTTL)
 	log.Printf("• Demo Mode: %t", cfg.DemoMode)
+
+	pve := proxmox.NewClient(cfg)
+	handler := api.NewHandler(cfg, pve)
+
+	srv := &http.Server{
+		Addr:    ":" + cfg.Port,
+		Handler: handler.Router(),
+	}
+
+	log.Printf("🚀 PVE-Pulse listening on http://localhost:%s", cfg.Port)
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatalf("❌ HTTP server failed: %v", err)
+	}
 }
