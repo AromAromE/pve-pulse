@@ -16,6 +16,10 @@ type Config struct {
 	Port     string
 	CacheTTL time.Duration
 	DemoMode bool
+
+	// Hermes dead-man's snitch settings.
+	CronOverdue      time.Duration
+	HermesTriggerURL string // optional outbound webhook for on-demand runs
 }
 
 // Load reads configuration from .env and environment variables.
@@ -25,15 +29,19 @@ func Load() (*Config, error) {
 	_ = godotenv.Load()
 
 	demoMode := parseBool(getEnv("DEMO_MODE", "false"))
-	cacheTTLSeconds := parseInt(getEnv("CACHE_TTL_SECONDS", "4"))
+	cacheTTLSeconds := parseInt(getEnv("CACHE_TTL_SECONDS", "4"), 4)
+	overdueMinutes := parseInt(getEnv("CRON_OVERDUE_MINUTES", "90"), 90)
 
 	cfg := &Config{
 		PVEHost:  getEnv("PVE_HOST", ""),
 		PVENode:  getEnv("PVE_NODE", "aromarome"),
 		PVEToken: getEnv("PVE_TOKEN", ""),
 		Port:     getEnv("PORT", "8080"),
-		CacheTTL: time.Duration(cacheTTLSeconds) * time.Second,
-		DemoMode: demoMode,
+
+		CacheTTL:         time.Duration(cacheTTLSeconds) * time.Second,
+		DemoMode:         demoMode,
+		CronOverdue:      time.Duration(overdueMinutes) * time.Minute,
+		HermesTriggerURL: getEnv("HERMES_TRIGGER_URL", ""),
 	}
 
 	// Fail-fast validation
@@ -57,11 +65,13 @@ func getEnv(key, defaultVal string) string {
 	return defaultVal
 }
 
-// Helper: Convert string to int with a safe fallback
-func parseInt(val string) int {
+// Helper: Convert string to int with a safe fallback.
+// A non-positive value also falls back, so a typo cannot silently produce a
+// zero TTL (caching disabled) or an already-expired overdue window.
+func parseInt(val string, defaultVal int) int {
 	res, err := strconv.Atoi(val)
-	if err != nil {
-		return 0
+	if err != nil || res <= 0 {
+		return defaultVal
 	}
 	return res
 }

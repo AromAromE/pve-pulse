@@ -12,6 +12,7 @@ import (
 
 	"pve-pulse/internal/cache"
 	"pve-pulse/internal/config"
+	"pve-pulse/internal/cron"
 	"pve-pulse/internal/proxmox"
 )
 
@@ -19,13 +20,15 @@ func newTestRouter() (*gin.Engine, *Handler) {
 	gin.SetMode(gin.TestMode)
 
 	cfg := &config.Config{
-		PVENode:  "aromarome",
-		Port:     "8080",
-		CacheTTL: 4 * time.Second,
-		DemoMode: true,
+		PVENode:     "aromarome",
+		Port:        "8080",
+		CacheTTL:    4 * time.Second,
+		DemoMode:    true,
+		CronOverdue: 90 * time.Minute,
 	}
 
-	h := NewHandler(cfg, proxmox.NewClient(cfg), cache.New())
+	snitch := cron.NewSnitch(cfg.CronOverdue)
+	h := NewHandler(cfg, proxmox.NewClient(cfg), cache.New(), snitch)
 	return h.Router(), h
 }
 
@@ -221,5 +224,75 @@ func TestGuestPowerAcceptsJSONBody(t *testing.T) {
 	payload := decodeJSON(t, rec)
 	if payload["type"] != "qemu" || payload["action"] != "reboot" {
 		t.Errorf("unexpected response: %v", payload)
+	}
+}
+
+func TestCronPingRecordsHeartbeat(t *testing.T) {
+	router, _ := newTestRouter()
+
+	rec := doRequest(t, router, http.MethodPost, "/api/cron/hermes/ping",
+		[]byte(`{"status":"success","duration_ms":1234,"message":"nightly backup ok"}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	status := doRequest(t, router, http.MethodGet, "/api/cron/hermes", nil)
+	payload := decodeJSON(t, status)
+
+	if payload["has_pinged"] != true {
+		t.Errorf("expected has_pinged true, got %v", payload["has_pinged"])
+	}
+	if payload["status"] != "success" {
+		t.Errorf("expected status success, got %v", payload["status"])
+	}
+	if payload["overdue"] != false {
+		t.Errorf("fresh heartbeat must not be overdue, got %v", payload["overdue"])
+	}
+	if payload["duration_ms"] != float64(1234) {
+		t.Errorf("expected duration_ms 1234, got %v", payload["duration_ms"])
+	}
+}
+
+func TestCronPingRejectsUnknownStatus(t *testing.T) {
+	router, h := newTestRouter()
+
+	rec := doRequest(t, router, http.MethodPost, "/api/cron/hermes/ping",
+		[]byte(`{"status":"exploded","duration_ms":1}`))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// A rejected heartbeat must not become proof of life.
+	if h.snitch.Snapshot().HasPinged {
+		t.Error("invalid heartbeat must not reset the last-seen clock")
+	}
+}
+
+func TestCronStatusBeforeAnyPing(t *testing.T) {
+	router, _ := newTestRouter()
+
+	rec := doRequest(t, router, http.MethodGet, "/api/cron/hermes", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+
+	payload := decodeJSON(t, rec)
+	if payload["has_pinged"] != false {
+		t.Errorf("expected has_pinged false, got %v", payload["has_pinged"])
+	}
+	if payload["overdue"] != true {
+		t.Error("a snitch that never heard a heartbeat must report overdue")
+	}
+	if payload["last_run"] != nil {
+		t.Errorf("expected last_run null, got %v", payload["last_run"])
+	}
+}
+
+func TestCronTriggerWithoutConfiguredURL(t *testing.T) {
+	router, _ := newTestRouter()
+
+	rec := doRequest(t, router, http.MethodPost, "/api/cron/hermes/trigger", nil)
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501, got %d (body=%s)", rec.Code, rec.Body.String())
 	}
 }

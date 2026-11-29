@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"pve-pulse/internal/cache"
 	"pve-pulse/internal/config"
+	"pve-pulse/internal/cron"
 	"pve-pulse/internal/proxmox"
 )
 
@@ -32,13 +34,24 @@ var (
 
 // Handler bundles the dependencies shared by all routes.
 type Handler struct {
-	cfg   *config.Config
-	pve   *proxmox.Client
-	cache *cache.Cache
+	cfg    *config.Config
+	pve    *proxmox.Client
+	cache  *cache.Cache
+	snitch *cron.Snitch
+
+	// Outbound webhook client. Separate from the Proxmox client: it must not
+	// inherit the TLS-skip settings or the 8s budget.
+	triggerClient *http.Client
 }
 
-func NewHandler(cfg *config.Config, pve *proxmox.Client, c *cache.Cache) *Handler {
-	return &Handler{cfg: cfg, pve: pve, cache: c}
+func NewHandler(cfg *config.Config, pve *proxmox.Client, c *cache.Cache, snitch *cron.Snitch) *Handler {
+	return &Handler{
+		cfg:           cfg,
+		pve:           pve,
+		cache:         c,
+		snitch:        snitch,
+		triggerClient: &http.Client{Timeout: 10 * time.Second},
+	}
 }
 
 // Router builds the Gin engine with middleware and routes.
@@ -50,6 +63,11 @@ func (h *Handler) Router() *gin.Engine {
 	r.GET("/api/node/guests", h.guests)
 	r.GET("/api/node/storage", h.storage)
 	r.POST("/api/node/guests/:type/:vmid/power", h.guestPower)
+
+	hermes := r.Group("/api/cron/hermes")
+	hermes.GET("", h.hermesStatus)
+	hermes.POST("/ping", h.hermesPing)
+	hermes.POST("/trigger", h.hermesTrigger)
 
 	// A JSON 404 keeps the error contract identical to every other failure.
 	r.NoRoute(func(c *gin.Context) {
@@ -203,6 +221,72 @@ func (h *Handler) guestPower(c *gin.Context) {
 		"action":  action,
 		"upid":    resp.UPID,
 		"message": resp.Message,
+	})
+}
+
+// --- Hermes dead-man's snitch ------------------------------------------------
+
+// heartbeatRequest is validated at the edge: an unknown status must never
+// reset the "last seen" clock.
+type heartbeatRequest struct {
+	Status     string `json:"status" binding:"required,oneof=running success failed"`
+	DurationMs int64  `json:"duration_ms"`
+	Message    string `json:"message"`
+}
+
+// hermesPing records a heartbeat from the scheduled Hermes job.
+func (h *Handler) hermesPing(c *gin.Context) {
+	var req heartbeatRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid heartbeat: " + err.Error()})
+		return
+	}
+
+	state := h.snitch.Ping(req.Status, req.DurationMs, req.Message)
+	c.JSON(http.StatusOK, gin.H{"recorded": true, "state": state})
+}
+
+// hermesStatus reports the last run, how long ago it was, and whether the job
+// is overdue. Silence reads as overdue from the very first call.
+func (h *Handler) hermesStatus(c *gin.Context) {
+	c.JSON(http.StatusOK, h.snitch.Snapshot())
+}
+
+// hermesTrigger asks the external scheduler to start a run now.
+func (h *Handler) hermesTrigger(c *gin.Context) {
+	if h.cfg.HermesTriggerURL == "" {
+		// Refusing loudly beats a fake 200 that makes the dashboard think a run
+		// started.
+		c.JSON(http.StatusNotImplemented, gin.H{
+			"error": "HERMES_TRIGGER_URL is not configured; nothing to call",
+		})
+		return
+	}
+
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, h.cfg.HermesTriggerURL, nil)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	resp, err := h.triggerClient.Do(req)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "trigger request failed: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		c.JSON(http.StatusBadGateway, gin.H{
+			"error":         fmt.Sprintf("trigger returned status %d", resp.StatusCode),
+			"upstream_code": resp.StatusCode,
+		})
+		return
+	}
+
+	c.JSON(http.StatusAccepted, gin.H{
+		"triggered":     true,
+		"upstream_code": resp.StatusCode,
 	})
 }
 

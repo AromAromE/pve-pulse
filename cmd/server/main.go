@@ -10,6 +10,7 @@ import (
 	"pve-pulse/internal/api"
 	"pve-pulse/internal/cache"
 	"pve-pulse/internal/config"
+	"pve-pulse/internal/cron"
 	"pve-pulse/internal/proxmox"
 )
 
@@ -29,11 +30,13 @@ func main() {
 	log.Printf("• Port: %s", cfg.Port)
 	log.Printf("• Node: %s", cfg.PVENode)
 	log.Printf("• Cache TTL: %v", cfg.CacheTTL)
+	log.Printf("• Cron overdue window: %v", cfg.CronOverdue)
 	log.Printf("• Demo Mode: %t", cfg.DemoMode)
 
 	pve := proxmox.NewClient(cfg)
 	telemetryCache := cache.New()
-	handler := api.NewHandler(cfg, pve, telemetryCache)
+	snitch := cron.NewSnitch(cfg.CronOverdue)
+	handler := api.NewHandler(cfg, pve, telemetryCache, snitch)
 
 	srv := &http.Server{
 		Addr:    ":" + cfg.Port,
