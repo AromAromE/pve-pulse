@@ -2,7 +2,10 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -17,6 +20,14 @@ const (
 	cacheKeyNodeStatus = "node:status"
 	cacheKeyGuests     = "guests:list"
 	cacheKeyStorage    = "storage:list"
+)
+
+// Guest types and power actions accepted by Proxmox. Anything else is rejected
+// before a request reaches the pveproxy daemon, and the type is used as a URL
+// path segment upstream, so a whitelist also prevents path injection.
+var (
+	validGuestTypes   = map[string]bool{"lxc": true, "qemu": true}
+	validPowerActions = map[string]bool{"start": true, "stop": true, "shutdown": true, "reboot": true}
 )
 
 // Handler bundles the dependencies shared by all routes.
@@ -38,6 +49,7 @@ func (h *Handler) Router() *gin.Engine {
 	r.GET("/api/node/status", h.nodeStatus)
 	r.GET("/api/node/guests", h.guests)
 	r.GET("/api/node/storage", h.storage)
+	r.POST("/api/node/guests/:type/:vmid/power", h.guestPower)
 
 	// A JSON 404 keeps the error contract identical to every other failure.
 	r.NoRoute(func(c *gin.Context) {
@@ -130,6 +142,68 @@ func setCacheHeader(c *gin.Context, hit bool) {
 		return
 	}
 	c.Header("X-Cache", "MISS")
+}
+
+// --- Guest power control -----------------------------------------------------
+
+type powerRequest struct {
+	Action string `json:"action"`
+}
+
+// guestPower dispatches start/stop/shutdown/reboot and purges the guest cache.
+func (h *Handler) guestPower(c *gin.Context) {
+	guestType := strings.ToLower(c.Param("type"))
+	if !validGuestTypes[guestType] {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": fmt.Sprintf("unsupported guest type %q (want lxc or qemu)", guestType),
+		})
+		return
+	}
+
+	vmid, err := strconv.Atoi(c.Param("vmid"))
+	if err != nil || vmid <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "vmid must be a positive integer"})
+		return
+	}
+
+	// Query parameter first so `curl -X POST ...?action=start` needs no body;
+	// otherwise take a JSON body.
+	action := strings.ToLower(c.Query("action"))
+	if action == "" {
+		var req powerRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON body: " + err.Error()})
+			return
+		}
+		action = strings.ToLower(req.Action)
+	}
+	if !validPowerActions[action] {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": fmt.Sprintf("unsupported action %q (want start, stop, shutdown or reboot)", action),
+		})
+		return
+	}
+
+	resp, err := h.pve.ExecutePowerAction(c.Request.Context(), guestType, vmid, action)
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+
+	// Proactive invalidation: the next poll must observe the transition, not a
+	// cached "running" for up to CACHE_TTL_SECONDS. Delete only after a
+	// successful dispatch — a rejected command must not discard a good entry.
+	h.cache.Delete(cacheKeyGuests)
+
+	// 202, not 200: Proxmox has queued an async task, the guest has not changed
+	// state yet. The UPID identifies that task.
+	c.JSON(http.StatusAccepted, gin.H{
+		"vmid":    vmid,
+		"type":    guestType,
+		"action":  action,
+		"upid":    resp.UPID,
+		"message": resp.Message,
+	})
 }
 
 // --- Middleware --------------------------------------------------------------

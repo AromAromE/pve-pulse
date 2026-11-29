@@ -29,10 +29,14 @@ func newTestRouter() (*gin.Engine, *Handler) {
 	return h.Router(), h
 }
 
-func doRequest(t *testing.T, router *gin.Engine, method, path string) *httptest.ResponseRecorder {
+func doRequest(t *testing.T, router *gin.Engine, method, path string, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
 
-	req := httptest.NewRequest(method, path, bytes.NewReader(nil))
+	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	return rec
@@ -51,7 +55,7 @@ func decodeJSON(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 func TestNodeStatusIsCached(t *testing.T) {
 	router, _ := newTestRouter()
 
-	first := doRequest(t, router, http.MethodGet, "/api/node/status")
+	first := doRequest(t, router, http.MethodGet, "/api/node/status", nil)
 	if first.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", first.Code)
 	}
@@ -59,7 +63,7 @@ func TestNodeStatusIsCached(t *testing.T) {
 		t.Errorf("first request should be MISS, got %q", got)
 	}
 
-	second := doRequest(t, router, http.MethodGet, "/api/node/status")
+	second := doRequest(t, router, http.MethodGet, "/api/node/status", nil)
 	if got := second.Header().Get("X-Cache"); got != "HIT" {
 		t.Errorf("second request should be HIT, got %q", got)
 	}
@@ -75,7 +79,7 @@ func TestNodeStatusIsCached(t *testing.T) {
 func TestGuestsReturnsUnifiedList(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodGet, "/api/node/guests")
+	rec := doRequest(t, router, http.MethodGet, "/api/node/guests", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (body=%s)", rec.Code, rec.Body.String())
 	}
@@ -99,7 +103,7 @@ func TestGuestsReturnsUnifiedList(t *testing.T) {
 func TestStorageReturnsPools(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodGet, "/api/node/storage")
+	rec := doRequest(t, router, http.MethodGet, "/api/node/storage", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (body=%s)", rec.Code, rec.Body.String())
 	}
@@ -114,7 +118,7 @@ func TestStorageReturnsPools(t *testing.T) {
 func TestCORSPreflight(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodOptions, "/api/node/status")
+	rec := doRequest(t, router, http.MethodOptions, "/api/node/status", nil)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("expected 204, got %d", rec.Code)
 	}
@@ -126,7 +130,7 @@ func TestCORSPreflight(t *testing.T) {
 func TestUnknownRouteReturnsJSON404(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodGet, "/api/nope")
+	rec := doRequest(t, router, http.MethodGet, "/api/nope", nil)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d", rec.Code)
 	}
@@ -138,5 +142,84 @@ func TestUnknownRouteReturnsJSON404(t *testing.T) {
 	payload := decodeJSON(t, rec)
 	if payload["error"] != "route not found" {
 		t.Errorf("expected route-not-found error, got %v", payload["error"])
+	}
+}
+
+func TestGuestPowerRejectsBadInput(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		body []byte
+	}{
+		{"unknown guest type", "/api/node/guests/docker/100/power?action=start", nil},
+		{"non-numeric vmid", "/api/node/guests/lxc/abc/power?action=start", nil},
+		{"negative vmid", "/api/node/guests/lxc/-1/power?action=start", nil},
+		{"action not whitelisted", "/api/node/guests/lxc/100/power?action=destroy", nil},
+		{"missing action", "/api/node/guests/lxc/100/power", []byte(`{}`)},
+		{"malformed json", "/api/node/guests/lxc/100/power", []byte(`{"action":`)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			router, h := newTestRouter()
+
+			rec := doRequest(t, router, http.MethodPost, tc.path, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (body=%s)", rec.Code, rec.Body.String())
+			}
+
+			// A rejected command must not touch the cache or the upstream client.
+			if _, found := h.cache.Get(cacheKeyGuests); found {
+				t.Error("cache must not be touched by an invalid command")
+			}
+		})
+	}
+}
+
+func TestGuestPowerAcceptsActionAndInvalidatesCache(t *testing.T) {
+	router, h := newTestRouter()
+
+	// Prime the guest cache through the public route.
+	doRequest(t, router, http.MethodGet, "/api/node/guests", nil)
+	if _, found := h.cache.Get(cacheKeyGuests); !found {
+		t.Fatal("expected guests to be cached after the first read")
+	}
+
+	rec := doRequest(t, router, http.MethodPost, "/api/node/guests/lxc/100/power?action=shutdown", nil)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	payload := decodeJSON(t, rec)
+	if payload["upid"] == "" || payload["upid"] == nil {
+		t.Errorf("expected a UPID in the response, got %v", payload["upid"])
+	}
+	if payload["action"] != "shutdown" || payload["vmid"] != float64(100) {
+		t.Errorf("unexpected response: %v", payload)
+	}
+
+	if _, found := h.cache.Get(cacheKeyGuests); found {
+		t.Error("power command must purge the guest cache")
+	}
+
+	// The next poll must miss and rebuild the entry.
+	after := doRequest(t, router, http.MethodGet, "/api/node/guests", nil)
+	if got := after.Header().Get("X-Cache"); got != "MISS" {
+		t.Errorf("expected MISS after invalidation, got %q", got)
+	}
+}
+
+func TestGuestPowerAcceptsJSONBody(t *testing.T) {
+	router, _ := newTestRouter()
+
+	rec := doRequest(t, router, http.MethodPost, "/api/node/guests/qemu/200/power",
+		[]byte(`{"action":"reboot"}`))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	payload := decodeJSON(t, rec)
+	if payload["type"] != "qemu" || payload["action"] != "reboot" {
+		t.Errorf("unexpected response: %v", payload)
 	}
 }
