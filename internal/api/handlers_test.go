@@ -116,6 +116,11 @@ func TestAuthRequiredWhenTokenConfigured(t *testing.T) {
 			if rec.Code != tc.want {
 				t.Fatalf("expected %d, got %d (body=%s)", tc.want, rec.Code, rec.Body.String())
 			}
+			if tc.want == http.StatusUnauthorized {
+				if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="pve-pulse"` {
+					t.Errorf("401 must advertise the auth scheme, got %q", got)
+				}
+			}
 		})
 	}
 }

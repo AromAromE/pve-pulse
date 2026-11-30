@@ -40,6 +40,8 @@ func main() {
 
 	if cfg.APIToken == "" {
 		log.Printf("⚠️  API_TOKEN is not set: the API is unauthenticated (LAN-only mode)")
+	} else if len(cfg.APIToken) < 16 {
+		log.Printf("⚠️  API_TOKEN is shorter than 16 characters; generate one with `openssl rand -hex 32`")
 	}
 	if cfg.PVEInsecureTLS {
 		log.Printf("⚠️  PVE_INSECURE_TLS is on: Proxmox certificate is not verified")

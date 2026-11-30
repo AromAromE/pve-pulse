@@ -329,6 +329,8 @@ func authMiddleware(token string) gin.HandlerFunc {
 		header := c.GetHeader("Authorization")
 		if !strings.HasPrefix(header, prefix) ||
 			subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(header, prefix)), []byte(token)) != 1 {
+			// RFC 7235: a 401 must say which scheme the client should use.
+			c.Header("WWW-Authenticate", `Bearer realm="pve-pulse"`)
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
