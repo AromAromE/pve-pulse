@@ -7,6 +7,8 @@ for a scheduled job.
 
 ![CI](https://github.com/AromAromE/pve-pulse/actions/workflows/ci.yml/badge.svg)
 
+![PVE-Pulse dashboard](docs/dashboard.png)
+
 Works against any Proxmox VE 8.x node: point it at your host with three environment
 variables, or run it with `DEMO_MODE=true` and no Proxmox at all.
 
@@ -19,6 +21,8 @@ internal/cache/           sync.RWMutex TTL cache
 internal/proxmox/         API-token client, DTOs, demo mock engine
 internal/api/             Gin handlers, routes, auth/CORS middleware, cache-aside
 internal/cron/            dead-man's snitch for the Hermes heartbeat
+web/                      React dashboard (Vite + TypeScript + TanStack Query)
+docs/                     screenshots used by this README
 ```
 
 Dependencies point one way: `cmd/server → api → proxmox → config`, plus `api → cache`
@@ -112,6 +116,38 @@ curl -s localhost:8080/healthz
 Multi-stage build: static binary on `golang:1.25-alpine`, runtime on `alpine:3.22` as
 UID 10001, `read_only` rootfs, `no-new-privileges`, capped logs, healthcheck on
 `/healthz`.
+
+## Dashboard
+
+The `web/` app is a Vite + React + TypeScript SPA using TanStack Query for polling.
+In development it proxies `/api` and `/healthz` to the Go server, so there is no CORS
+and the token never crosses origins.
+
+```bash
+# terminal 1
+make demo                      # or: DEMO_MODE=true go run ./cmd/server
+
+# terminal 2
+cd web
+npm install
+npm run dev                    # http://localhost:5173
+```
+
+Dev token: put `VITE_API_TOKEN=...` in `web/.env.local`, or click **Token** in the
+header and paste it — it is kept in `sessionStorage` for that tab only, never baked
+into the bundle. A `401` opens the dialog automatically.
+
+Polling intervals are deliberately `status 4s`, `guests 5s`, `storage 15s`, `cron 10s`.
+The status interval matches the backend cache TTL: polling faster than the cache only
+re-reads the same entry.
+
+Power buttons show a pending state until the next poll; they do not optimistically
+flip the row, because `202` means "queued", not "done". Destructive actions ask for
+confirmation.
+
+```bash
+cd web && npm run build        # typecheck + production build into web/dist
+```
 
 ## Tests and CI
 

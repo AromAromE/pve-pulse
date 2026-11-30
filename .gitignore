@@ -5,10 +5,17 @@
 pve-pulse
 pve-pulse.exe
 /dist/
+/bin/
 *.exe
 *.test
 *.out
 tmp/
+
+# Frontend
+web/node_modules/
+web/dist/
+web/.env.local
+web/.env.*.local
 
 # Editor / OS noise
 .vscode/
