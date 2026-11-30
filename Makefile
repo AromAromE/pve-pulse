@@ -1,25 +1,31 @@
-.PHONY: help demo run test vet fmt build docker
+.PHONY: help web build-web demo run test vet fmt build docker
 
 help: ## show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-8s %s\n", $$1, $$2}'
 
-demo: ## run with mock telemetry (no Proxmox needed)
-	DEMO_MODE=true go run ./cmd/server
+web: ## install deps and build the dashboard into internal/webui/dist
+	cd web && npm ci && npm run build
 
-run: ## run with values from .env
-	go run ./cmd/server
+build-web: ## rebuild the dashboard using the existing node_modules
+	cd web && npm run build
 
-test: ## run all tests
+demo: build-web ## run with mock telemetry and the embedded dashboard
+	DEMO_MODE=true go run -tags embedui ./cmd/server
+
+run: build-web ## run with values from .env and the embedded dashboard
+	go run -tags embedui ./cmd/server
+
+test: ## run all Go tests
 	go test ./...
 
 vet: ## run go vet
 	go vet ./...
 
-fmt: ## format the tree
+fmt: ## format the Go tree
 	gofmt -w .
 
-build: ## static linux binary in bin/
-	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-w -s" -o bin/pve-pulse ./cmd/server
+build: web ## static linux binary with the dashboard embedded
+	CGO_ENABLED=0 GOOS=linux go build -tags embedui -trimpath -ldflags="-w -s" -o bin/pve-pulse ./cmd/server
 
-docker: ## build and start the container
+docker: ## build and start the container (dashboard embedded)
 	docker compose up -d --build

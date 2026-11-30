@@ -12,6 +12,9 @@ for a scheduled job.
 Works against any Proxmox VE 8.x node: point it at your host with three environment
 variables, or run it with `DEMO_MODE=true` and no Proxmox at all.
 
+Release builds embed the React dashboard into the Go binary (`embed.FS`), so a single
+container serves both the API and the UI — no nginx, no CORS in production.
+
 ## Layout
 
 ```
@@ -21,6 +24,7 @@ internal/cache/           sync.RWMutex TTL cache
 internal/proxmox/         API-token client, DTOs, demo mock engine
 internal/api/             Gin handlers, routes, auth/CORS middleware, cache-aside
 internal/cron/            dead-man's snitch for the Hermes heartbeat
+internal/webui/           embedded dashboard + SPA fallback (build tag embedui)
 web/                      React dashboard (Vite + TypeScript + TanStack Query)
 docs/                     screenshots used by this README
 ```
@@ -38,10 +42,14 @@ go run ./cmd/server
 No Proxmox needed:
 
 ```bash
-make demo                 # DEMO_MODE=true go run ./cmd/server
+make demo                 # builds the dashboard, then runs demo mode with it embedded
 curl -s localhost:8080/healthz
 curl -s localhost:8080/api/v1/node/status
 ```
+
+`make demo` runs `npm run build` first, so the dashboard is available at
+`http://localhost:8080/`. A plain `go run ./cmd/server` skips the UI and serves a
+placeholder page at `/` — the API works either way.
 
 ## Configuration
 
@@ -113,11 +121,17 @@ docker compose ps
 curl -s localhost:8080/healthz
 ```
 
-Multi-stage build: static binary on `golang:1.25-alpine`, runtime on `alpine:3.22` as
-UID 10001, `read_only` rootfs, `no-new-privileges`, capped logs, healthcheck on
-`/healthz`.
+Multi-stage build: the dashboard is built on `node:22-alpine`, the binary on
+`golang:1.25-alpine` with `-tags embedui`, and the runtime is `alpine:3.22` as UID
+10001 — `read_only` rootfs, `no-new-privileges`, capped logs, healthcheck on
+`/healthz`. Open `http://localhost:8080/` for the dashboard and paste your `API_TOKEN`
+when it asks.
 
 ## Dashboard
+
+Release builds serve the dashboard at `/` from the same binary. Unknown non-API paths
+fall back to `index.html`, so refreshing a client-side route works. Hashed assets get
+`Cache-Control: immutable`; `index.html` is `no-cache`, so a deploy never serves stale JS.
 
 The `web/` app is a Vite + React + TypeScript SPA using TanStack Query for polling.
 In development it proxies `/api` and `/healthz` to the Go server, so there is no CORS
@@ -146,7 +160,9 @@ flip the row, because `202` means "queued", not "done". Destructive actions ask 
 confirmation.
 
 ```bash
-cd web && npm run build        # typecheck + production build into web/dist
+cd web && npm run build        # typecheck + production build into internal/webui/dist
+make web                       # same thing, with npm ci
+CGO_ENABLED=0 go build -tags embedui -trimpath -ldflags="-w -s" -o pve-pulse ./cmd/server
 ```
 
 ## Tests and CI

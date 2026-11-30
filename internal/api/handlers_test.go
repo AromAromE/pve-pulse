@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -238,6 +239,38 @@ func TestUnknownRouteReturnsJSON404(t *testing.T) {
 	if payload["error"] != "route not found" {
 		t.Errorf("expected route-not-found error, got %v", payload["error"])
 	}
+}
+
+func TestRootServesDashboard(t *testing.T) {
+	router, _ := newTestRouter()
+
+	rec := doRequest(t, router, http.MethodGet, "/", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for the dashboard root, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "PVE-Pulse") {
+		t.Errorf("root body does not look like the dashboard: %s", rec.Body.String())
+	}
+}
+
+func TestClientRouteFallsBackToDashboard(t *testing.T) {
+	router, _ := newTestRouter()
+
+	// A refresh on a client-side route must render the app, not a JSON 404.
+	rec := doRequest(t, router, http.MethodGet, "/guests/100", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected the SPA fallback, got %d", rec.Code)
+	}
+}
+
+func TestUnknownAPIRouteStillReturnsJSON(t *testing.T) {
+	router, _ := newTestRouter()
+
+	rec := doRequest(t, router, http.MethodGet, "/api/v1/nope", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", rec.Code)
+	}
+	decodeJSON(t, rec)
 }
 
 func TestGuestPowerRejectsBadInput(t *testing.T) {

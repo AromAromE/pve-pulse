@@ -22,7 +22,10 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: 'dist',
+    // Vite writes directly into the Go embed directory; `make web` then only
+    // needs to run the build.
+    outDir: '../internal/webui/dist',
+    emptyOutDir: true,
     sourcemap: false,
   },
 })

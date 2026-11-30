@@ -19,6 +19,12 @@ jobs:
           go-version: "1.25.x"
           cache: true
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
       - name: gofmt
         run: |
           unformatted="$(gofmt -l .)"
@@ -31,8 +37,14 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      - name: build
-        run: go build ./...
+      - name: build dashboard
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: build (dashboard embedded)
+        run: go build -tags embedui ./...
 
       - name: test
         run: go test ./...

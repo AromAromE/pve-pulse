@@ -1,5 +1,17 @@
 # syntax=docker/dockerfile:1
 
+# --- Stage 0: dashboard ------------------------------------------------------
+FROM node:22-alpine AS web
+
+WORKDIR /web
+
+# Vite writes to ../internal/webui/dist, so /internal/webui/dist is the output.
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+
+COPY web/ ./
+RUN npm run build
+
 # --- Stage 1: build ----------------------------------------------------------
 FROM golang:1.25-alpine AS builder
 
@@ -11,11 +23,14 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+COPY --from=web /internal/webui/dist ./internal/webui/dist
 
+# embedui bakes the dashboard into the binary: one container serves API + UI.
 # CGO_ENABLED=0 -> fully static binary, runs on an empty Alpine rootfs.
 # -trimpath      -> no absolute host paths inside the binary (reproducible).
 # -ldflags "-w -s" -> drop DWARF + symbol table.
 RUN CGO_ENABLED=0 GOOS=linux go build \
+    -tags embedui \
     -trimpath \
     -ldflags="-w -s" \
     -o /out/pve-pulse ./cmd/server

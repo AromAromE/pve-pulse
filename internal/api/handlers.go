@@ -15,6 +15,7 @@ import (
 	"pve-pulse/internal/config"
 	"pve-pulse/internal/cron"
 	"pve-pulse/internal/proxmox"
+	"pve-pulse/internal/webui"
 )
 
 // Cache keys are shared by the read path and any future invalidation.
@@ -45,6 +46,9 @@ type Handler struct {
 	triggerClient *http.Client
 
 	started time.Time
+
+	// ui serves the embedded dashboard (or a placeholder when it was not built).
+	ui http.Handler
 }
 
 func NewHandler(cfg *config.Config, pve *proxmox.Client, c *cache.Cache, snitch *cron.Snitch) *Handler {
@@ -55,6 +59,7 @@ func NewHandler(cfg *config.Config, pve *proxmox.Client, c *cache.Cache, snitch 
 		snitch:        snitch,
 		triggerClient: &http.Client{Timeout: 10 * time.Second},
 		started:       time.Now(),
+		ui:            webui.Handler(),
 	}
 }
 
@@ -83,8 +88,21 @@ func (h *Handler) Router() *gin.Engine {
 		hermes.POST("/trigger", h.hermesTrigger)
 	}
 
-	// A JSON 404 keeps the error contract identical to every other failure.
+	// A JSON 404 keeps the error contract identical to every other failure —
+	// except for browser navigations, which belong to the SPA router.
 	r.NoRoute(func(c *gin.Context) {
+		isBrowserPath := c.Request.Method == http.MethodGet &&
+			!strings.HasPrefix(c.Request.URL.Path, "/api/") &&
+			c.Request.URL.Path != "/healthz"
+
+		if isBrowserPath {
+			// Gin pre-sets 404 before running NoRoute handlers; without this the
+			// dashboard body would be served with a 404 status.
+			c.Status(http.StatusOK)
+			h.ui.ServeHTTP(c.Writer, c.Request)
+			return
+		}
+
 		c.JSON(http.StatusNotFound, gin.H{"error": "route not found"})
 	})
 

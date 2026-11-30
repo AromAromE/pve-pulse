@@ -17,6 +17,9 @@ web/dist/
 web/.env.local
 web/.env.*.local
 
+# Dashboard build output, embedded into the binary at build time
+internal/webui/dist/
+
 # Editor / OS noise
 .vscode/
 .idea/
