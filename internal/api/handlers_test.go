@@ -16,20 +16,27 @@ import (
 	"pve-pulse/internal/proxmox"
 )
 
-func newTestRouter() (*gin.Engine, *Handler) {
-	gin.SetMode(gin.TestMode)
-
-	cfg := &config.Config{
-		PVENode:     "aromarome",
-		Port:        "8080",
-		CacheTTL:    4 * time.Second,
-		DemoMode:    true,
-		CronOverdue: 90 * time.Minute,
+func testConfig() *config.Config {
+	return &config.Config{
+		PVENode:        "pve",
+		Port:           "8080",
+		CacheTTL:       4 * time.Second,
+		DemoMode:       true,
+		PVEInsecureTLS: true,
+		CronOverdue:    90 * time.Minute,
 	}
+}
+
+func newTestRouterWith(cfg *config.Config) (*gin.Engine, *Handler) {
+	gin.SetMode(gin.TestMode)
 
 	snitch := cron.NewSnitch(cfg.CronOverdue)
 	h := NewHandler(cfg, proxmox.NewClient(cfg), cache.New(), snitch)
 	return h.Router(), h
+}
+
+func newTestRouter() (*gin.Engine, *Handler) {
+	return newTestRouterWith(testConfig())
 }
 
 func doRequest(t *testing.T, router *gin.Engine, method, path string, body []byte) *httptest.ResponseRecorder {
@@ -38,6 +45,19 @@ func doRequest(t *testing.T, router *gin.Engine, method, path string, body []byt
 	req := httptest.NewRequest(method, path, bytes.NewReader(body))
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+func doRequestWithAuth(t *testing.T, router *gin.Engine, method, path, token string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	req := httptest.NewRequest(method, path, nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	rec := httptest.NewRecorder()
@@ -55,10 +75,77 @@ func decodeJSON(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	return payload
 }
 
+func TestHealthzIsPublicAndReportsDemoMode(t *testing.T) {
+	cfg := testConfig()
+	cfg.APIToken = "secret"
+	router, _ := newTestRouterWith(cfg)
+
+	// No Authorization header: health must still answer.
+	rec := doRequest(t, router, http.MethodGet, "/healthz", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 without a token, got %d", rec.Code)
+	}
+
+	payload := decodeJSON(t, rec)
+	if payload["status"] != "ok" {
+		t.Errorf("expected status ok, got %v", payload["status"])
+	}
+	if payload["demo_mode"] != true {
+		t.Errorf("expected demo_mode true, got %v", payload["demo_mode"])
+	}
+}
+
+func TestAuthRequiredWhenTokenConfigured(t *testing.T) {
+	cfg := testConfig()
+	cfg.APIToken = "s3cret"
+	router, _ := newTestRouterWith(cfg)
+
+	cases := []struct {
+		name  string
+		token string
+		want  int
+	}{
+		{"no header", "", http.StatusUnauthorized},
+		{"wrong token", "nope", http.StatusUnauthorized},
+		{"correct token", "s3cret", http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequestWithAuth(t, router, http.MethodGet, "/api/v1/node/status", tc.token)
+			if rec.Code != tc.want {
+				t.Fatalf("expected %d, got %d (body=%s)", tc.want, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestAuthPreflightIsNotBlocked(t *testing.T) {
+	cfg := testConfig()
+	cfg.APIToken = "s3cret"
+	router, _ := newTestRouterWith(cfg)
+
+	// Browsers never attach Authorization to a preflight, so CORS must answer
+	// before auth runs.
+	rec := doRequest(t, router, http.MethodOptions, "/api/v1/node/status", nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 preflight, got %d", rec.Code)
+	}
+}
+
+func TestLegacyUnversionedPathIsNotFound(t *testing.T) {
+	router, _ := newTestRouter()
+
+	rec := doRequest(t, router, http.MethodGet, "/api/node/status", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for the pre-v1 path, got %d", rec.Code)
+	}
+}
+
 func TestNodeStatusIsCached(t *testing.T) {
 	router, _ := newTestRouter()
 
-	first := doRequest(t, router, http.MethodGet, "/api/node/status", nil)
+	first := doRequest(t, router, http.MethodGet, "/api/v1/node/status", nil)
 	if first.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", first.Code)
 	}
@@ -66,7 +153,7 @@ func TestNodeStatusIsCached(t *testing.T) {
 		t.Errorf("first request should be MISS, got %q", got)
 	}
 
-	second := doRequest(t, router, http.MethodGet, "/api/node/status", nil)
+	second := doRequest(t, router, http.MethodGet, "/api/v1/node/status", nil)
 	if got := second.Header().Get("X-Cache"); got != "HIT" {
 		t.Errorf("second request should be HIT, got %q", got)
 	}
@@ -82,7 +169,7 @@ func TestNodeStatusIsCached(t *testing.T) {
 func TestGuestsReturnsUnifiedList(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodGet, "/api/node/guests", nil)
+	rec := doRequest(t, router, http.MethodGet, "/api/v1/node/guests", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (body=%s)", rec.Code, rec.Body.String())
 	}
@@ -106,7 +193,7 @@ func TestGuestsReturnsUnifiedList(t *testing.T) {
 func TestStorageReturnsPools(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodGet, "/api/node/storage", nil)
+	rec := doRequest(t, router, http.MethodGet, "/api/v1/node/storage", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (body=%s)", rec.Code, rec.Body.String())
 	}
@@ -121,7 +208,7 @@ func TestStorageReturnsPools(t *testing.T) {
 func TestCORSPreflight(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodOptions, "/api/node/status", nil)
+	rec := doRequest(t, router, http.MethodOptions, "/api/v1/node/status", nil)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("expected 204, got %d", rec.Code)
 	}
@@ -154,12 +241,12 @@ func TestGuestPowerRejectsBadInput(t *testing.T) {
 		path string
 		body []byte
 	}{
-		{"unknown guest type", "/api/node/guests/docker/100/power?action=start", nil},
-		{"non-numeric vmid", "/api/node/guests/lxc/abc/power?action=start", nil},
-		{"negative vmid", "/api/node/guests/lxc/-1/power?action=start", nil},
-		{"action not whitelisted", "/api/node/guests/lxc/100/power?action=destroy", nil},
-		{"missing action", "/api/node/guests/lxc/100/power", []byte(`{}`)},
-		{"malformed json", "/api/node/guests/lxc/100/power", []byte(`{"action":`)},
+		{"unknown guest type", "/api/v1/node/guests/docker/100/power?action=start", nil},
+		{"non-numeric vmid", "/api/v1/node/guests/lxc/abc/power?action=start", nil},
+		{"negative vmid", "/api/v1/node/guests/lxc/-1/power?action=start", nil},
+		{"action not whitelisted", "/api/v1/node/guests/lxc/100/power?action=destroy", nil},
+		{"missing action", "/api/v1/node/guests/lxc/100/power", []byte(`{}`)},
+		{"malformed json", "/api/v1/node/guests/lxc/100/power", []byte(`{"action":`)},
 	}
 
 	for _, tc := range cases {
@@ -183,12 +270,12 @@ func TestGuestPowerAcceptsActionAndInvalidatesCache(t *testing.T) {
 	router, h := newTestRouter()
 
 	// Prime the guest cache through the public route.
-	doRequest(t, router, http.MethodGet, "/api/node/guests", nil)
+	doRequest(t, router, http.MethodGet, "/api/v1/node/guests", nil)
 	if _, found := h.cache.Get(cacheKeyGuests); !found {
 		t.Fatal("expected guests to be cached after the first read")
 	}
 
-	rec := doRequest(t, router, http.MethodPost, "/api/node/guests/lxc/100/power?action=shutdown", nil)
+	rec := doRequest(t, router, http.MethodPost, "/api/v1/node/guests/lxc/100/power?action=shutdown", nil)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d (body=%s)", rec.Code, rec.Body.String())
 	}
@@ -206,7 +293,7 @@ func TestGuestPowerAcceptsActionAndInvalidatesCache(t *testing.T) {
 	}
 
 	// The next poll must miss and rebuild the entry.
-	after := doRequest(t, router, http.MethodGet, "/api/node/guests", nil)
+	after := doRequest(t, router, http.MethodGet, "/api/v1/node/guests", nil)
 	if got := after.Header().Get("X-Cache"); got != "MISS" {
 		t.Errorf("expected MISS after invalidation, got %q", got)
 	}
@@ -215,7 +302,7 @@ func TestGuestPowerAcceptsActionAndInvalidatesCache(t *testing.T) {
 func TestGuestPowerAcceptsJSONBody(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodPost, "/api/node/guests/qemu/200/power",
+	rec := doRequest(t, router, http.MethodPost, "/api/v1/node/guests/qemu/200/power",
 		[]byte(`{"action":"reboot"}`))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d (body=%s)", rec.Code, rec.Body.String())
@@ -230,13 +317,13 @@ func TestGuestPowerAcceptsJSONBody(t *testing.T) {
 func TestCronPingRecordsHeartbeat(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodPost, "/api/cron/hermes/ping",
+	rec := doRequest(t, router, http.MethodPost, "/api/v1/cron/hermes/ping",
 		[]byte(`{"status":"success","duration_ms":1234,"message":"nightly backup ok"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (body=%s)", rec.Code, rec.Body.String())
 	}
 
-	status := doRequest(t, router, http.MethodGet, "/api/cron/hermes", nil)
+	status := doRequest(t, router, http.MethodGet, "/api/v1/cron/hermes", nil)
 	payload := decodeJSON(t, status)
 
 	if payload["has_pinged"] != true {
@@ -256,7 +343,7 @@ func TestCronPingRecordsHeartbeat(t *testing.T) {
 func TestCronPingRejectsUnknownStatus(t *testing.T) {
 	router, h := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodPost, "/api/cron/hermes/ping",
+	rec := doRequest(t, router, http.MethodPost, "/api/v1/cron/hermes/ping",
 		[]byte(`{"status":"exploded","duration_ms":1}`))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d (body=%s)", rec.Code, rec.Body.String())
@@ -271,7 +358,7 @@ func TestCronPingRejectsUnknownStatus(t *testing.T) {
 func TestCronStatusBeforeAnyPing(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodGet, "/api/cron/hermes", nil)
+	rec := doRequest(t, router, http.MethodGet, "/api/v1/cron/hermes", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
@@ -291,7 +378,7 @@ func TestCronStatusBeforeAnyPing(t *testing.T) {
 func TestCronTriggerWithoutConfiguredURL(t *testing.T) {
 	router, _ := newTestRouter()
 
-	rec := doRequest(t, router, http.MethodPost, "/api/cron/hermes/trigger", nil)
+	rec := doRequest(t, router, http.MethodPost, "/api/v1/cron/hermes/trigger", nil)
 	if rec.Code != http.StatusNotImplemented {
 		t.Fatalf("expected 501, got %d (body=%s)", rec.Code, rec.Body.String())
 	}

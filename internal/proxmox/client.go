@@ -25,7 +25,10 @@ type Client struct {
 func NewClient(cfg *config.Config) *Client {
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true, // Safe for local LAN self-signed PVE certificates
+			// Proxmox ships a self-signed certificate on :8006. Default to
+			// skipping verification for the LAN, but let PVE_INSECURE_TLS=false
+			// use the system trust store when the cert is properly signed.
+			InsecureSkipVerify: cfg.PVEInsecureTLS,
 		},
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 10,

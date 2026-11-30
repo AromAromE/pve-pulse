@@ -17,6 +17,15 @@ type Config struct {
 	CacheTTL time.Duration
 	DemoMode bool
 
+	// PVEInsecureTLS skips certificate verification for the self-signed LAN
+	// certificate. Default true; set PVE_INSECURE_TLS=false when the Proxmox
+	// certificate is signed by a CA the container trusts.
+	PVEInsecureTLS bool
+
+	// APIToken protects this API. Empty means "open" (LAN-only mode) and is
+	// logged as a warning at startup.
+	APIToken string
+
 	// Hermes dead-man's snitch settings.
 	CronOverdue      time.Duration
 	HermesTriggerURL string // optional outbound webhook for on-demand runs
@@ -28,18 +37,21 @@ func Load() (*Config, error) {
 	// because environment variables might be passed directly by the OS/container.
 	_ = godotenv.Load()
 
-	demoMode := parseBool(getEnv("DEMO_MODE", "false"))
+	demoMode := parseBoolDefault(getEnv("DEMO_MODE", "false"), false)
 	cacheTTLSeconds := parseInt(getEnv("CACHE_TTL_SECONDS", "4"), 4)
 	overdueMinutes := parseInt(getEnv("CRON_OVERDUE_MINUTES", "90"), 90)
 
 	cfg := &Config{
 		PVEHost:  getEnv("PVE_HOST", ""),
-		PVENode:  getEnv("PVE_NODE", "aromarome"),
+		PVENode:  getEnv("PVE_NODE", "pve"),
 		PVEToken: getEnv("PVE_TOKEN", ""),
 		Port:     getEnv("PORT", "8080"),
 
-		CacheTTL:         time.Duration(cacheTTLSeconds) * time.Second,
-		DemoMode:         demoMode,
+		CacheTTL:       time.Duration(cacheTTLSeconds) * time.Second,
+		DemoMode:       demoMode,
+		PVEInsecureTLS: parseBoolDefault(getEnv("PVE_INSECURE_TLS", "true"), true),
+		APIToken:       getEnv("API_TOKEN", ""),
+
 		CronOverdue:      time.Duration(overdueMinutes) * time.Minute,
 		HermesTriggerURL: getEnv("HERMES_TRIGGER_URL", ""),
 	}
@@ -76,11 +88,11 @@ func parseInt(val string, defaultVal int) int {
 	return res
 }
 
-// Helper: Convert string to bool (accepts "1", "t", "T", "true", "TRUE")
-func parseBool(val string) bool {
+// Helper: Convert string to bool, falling back on unparseable input.
+func parseBoolDefault(val string, defaultVal bool) bool {
 	res, err := strconv.ParseBool(val)
 	if err != nil {
-		return false
+		return defaultVal
 	}
 	return res
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -42,6 +43,8 @@ type Handler struct {
 	// Outbound webhook client. Separate from the Proxmox client: it must not
 	// inherit the TLS-skip settings or the 8s budget.
 	triggerClient *http.Client
+
+	started time.Time
 }
 
 func NewHandler(cfg *config.Config, pve *proxmox.Client, c *cache.Cache, snitch *cron.Snitch) *Handler {
@@ -51,6 +54,7 @@ func NewHandler(cfg *config.Config, pve *proxmox.Client, c *cache.Cache, snitch 
 		cache:         c,
 		snitch:        snitch,
 		triggerClient: &http.Client{Timeout: 10 * time.Second},
+		started:       time.Now(),
 	}
 }
 
@@ -59,15 +63,25 @@ func (h *Handler) Router() *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery(), corsMiddleware())
 
-	r.GET("/api/node/status", h.nodeStatus)
-	r.GET("/api/node/guests", h.guests)
-	r.GET("/api/node/storage", h.storage)
-	r.POST("/api/node/guests/:type/:vmid/power", h.guestPower)
+	// Public: used by container healthchecks and uptime monitors. A healthcheck
+	// that needs a secret is a healthcheck your orchestrator cannot use.
+	r.GET("/healthz", h.health)
 
-	hermes := r.Group("/api/cron/hermes")
-	hermes.GET("", h.hermesStatus)
-	hermes.POST("/ping", h.hermesPing)
-	hermes.POST("/trigger", h.hermesTrigger)
+	// Versioned API. Moving to /api/v1 is free now; doing it after a client
+	// exists is not.
+	api := r.Group("/api/v1")
+	api.Use(authMiddleware(h.cfg.APIToken))
+	{
+		api.GET("/node/status", h.nodeStatus)
+		api.GET("/node/guests", h.guests)
+		api.GET("/node/storage", h.storage)
+		api.POST("/node/guests/:type/:vmid/power", h.guestPower)
+
+		hermes := api.Group("/cron/hermes")
+		hermes.GET("", h.hermesStatus)
+		hermes.POST("/ping", h.hermesPing)
+		hermes.POST("/trigger", h.hermesTrigger)
+	}
 
 	// A JSON 404 keeps the error contract identical to every other failure.
 	r.NoRoute(func(c *gin.Context) {
@@ -75,6 +89,15 @@ func (h *Handler) Router() *gin.Engine {
 	})
 
 	return r
+}
+
+// health reports liveness plus whether the payloads are mock data.
+func (h *Handler) health(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"status":         "ok",
+		"demo_mode":      h.cfg.DemoMode,
+		"uptime_seconds": int64(time.Since(h.started).Seconds()),
+	})
 }
 
 // --- Telemetry ---------------------------------------------------------------
@@ -291,6 +314,28 @@ func (h *Handler) hermesTrigger(c *gin.Context) {
 }
 
 // --- Middleware --------------------------------------------------------------
+
+// authMiddleware enforces a bearer token when API_TOKEN is configured.
+// An empty token means LAN-only mode: allowed, but main logs a warning.
+// Constant-time comparison avoids leaking the token length/prefix by timing.
+func authMiddleware(token string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if token == "" {
+			c.Next()
+			return
+		}
+
+		const prefix = "Bearer "
+		header := c.GetHeader("Authorization")
+		if !strings.HasPrefix(header, prefix) ||
+			subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(header, prefix)), []byte(token)) != 1 {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+
+		c.Next()
+	}
+}
 
 // corsMiddleware lets a browser frontend on another origin call this API.
 // Preflight must Abort: returning without it lets Gin continue into the route

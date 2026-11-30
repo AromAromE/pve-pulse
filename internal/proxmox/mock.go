@@ -4,9 +4,11 @@ import (
 	"math/rand"
 )
 
-// GetMockNodeStatus generates realistic telemetry matching your i3 10th-Gen homelab
+// GetMockNodeStatus generates realistic telemetry for demo mode.
+// Values are generic on purpose: this repository should not ship one user's
+// homelab names, so anyone who clones it sees a neutral example.
 func GetMockNodeStatus(nodeName string) *NodeStatusDTO {
-	// Slight jitter so the UI feels live when polling
+	// Slight jitter so the UI feels live when polling.
 	jitter := float64(rand.Intn(100)) / 10.0 // 0.0 to 10.0%
 	cpuUsage := 12.5 + jitter
 
@@ -23,7 +25,7 @@ func GetMockNodeStatus(nodeName string) *NodeStatusDTO {
 		Status:    "online",
 		Uptime:    184200, // ~2.1 days
 		CPU:       cpuUsage,
-		CPUCores:  8, // 4 cores / 8 threads (i3-10100)
+		CPUCores:  8,
 		CPUModel:  "Intel(R) Core(TM) i3-10100 CPU @ 3.60GHz",
 		MemUsed:   usedRam,
 		MemTotal:  totalRam,
@@ -33,12 +35,12 @@ func GetMockNodeStatus(nodeName string) *NodeStatusDTO {
 	}
 }
 
-// GetMockGuests returns realistic homelab LXC containers and VMs
+// GetMockGuests returns a generic LXC + QEMU mix for demo mode.
 func GetMockGuests() []GuestDTO {
 	return []GuestDTO{
 		{
 			VMID:      100,
-			Name:      "docker-core",
+			Name:      "web-01",
 			Type:      "lxc",
 			Status:    "running",
 			CPU:       4.8,
@@ -51,7 +53,7 @@ func GetMockGuests() []GuestDTO {
 		},
 		{
 			VMID:      101,
-			Name:      "hermes-agent",
+			Name:      "db-01",
 			Type:      "lxc",
 			Status:    "running",
 			CPU:       2.1,
@@ -64,7 +66,7 @@ func GetMockGuests() []GuestDTO {
 		},
 		{
 			VMID:      102,
-			Name:      "jellyfin-media",
+			Name:      "media-01",
 			Type:      "lxc",
 			Status:    "running",
 			CPU:       8.4,
@@ -77,7 +79,7 @@ func GetMockGuests() []GuestDTO {
 		},
 		{
 			VMID:      200,
-			Name:      "minecraft-server",
+			Name:      "test-vm",
 			Type:      "qemu",
 			Status:    "stopped",
 			CPU:       0.0,
@@ -91,7 +93,7 @@ func GetMockGuests() []GuestDTO {
 	}
 }
 
-// GetMockStorage returns the default Proxmox root and LVM-thin storage pools
+// GetMockStorage returns the default Proxmox root and LVM-thin storage pools.
 func GetMockStorage() []StorageDTO {
 	return []StorageDTO{
 		{
