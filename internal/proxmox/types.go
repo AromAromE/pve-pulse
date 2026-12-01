@@ -18,6 +18,26 @@ type NodeStatusDTO struct {
 	SwapUsed  uint64    `json:"swap_used_bytes"`
 	SwapTotal uint64    `json:"swap_total_bytes"`
 	LoadAvg   []float64 `json:"load_average"`
+
+	// Degraded is set when the value did not come from Proxmox. The request
+	// still succeeds (a blip should not blank the dashboard), but the client
+	// must be able to tell real telemetry from a fallback.
+	Degraded    bool   `json:"degraded"`
+	StaleReason string `json:"stale_reason,omitempty"`
+}
+
+// GuestList is the merged LXC + QEMU snapshot together with its provenance.
+type GuestList struct {
+	Guests      []GuestDTO `json:"guests"`
+	Degraded    bool       `json:"degraded"`
+	StaleReason string     `json:"stale_reason,omitempty"`
+}
+
+// StorageList is the storage snapshot together with its provenance.
+type StorageList struct {
+	Storage     []StorageDTO `json:"storage"`
+	Degraded    bool         `json:"degraded"`
+	StaleReason string       `json:"stale_reason,omitempty"`
 }
 
 // GuestDTO represents a unified LXC container or QEMU virtual machine

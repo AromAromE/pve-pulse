@@ -135,19 +135,27 @@ func (h *Handler) nodeStatus(c *gin.Context) {
 // guests serves the unified LXC + QEMU list behind an envelope: the shape can
 // grow (count, updated_at) without breaking clients that expect an object.
 func (h *Handler) guests(c *gin.Context) {
-	guests, hit, err := cached(c.Request.Context(), h, cacheKeyGuests, h.pve.GetGuests)
+	list, hit, err := cached(c.Request.Context(), h, cacheKeyGuests, h.pve.GetGuests)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
 
+	if list == nil {
+		list = &proxmox.GuestList{}
+	}
 	// A nil slice marshals to JSON null; an empty list must be [].
-	if guests == nil {
-		guests = []proxmox.GuestDTO{}
+	if list.Guests == nil {
+		list.Guests = []proxmox.GuestDTO{}
 	}
 
 	setCacheHeader(c, hit)
-	c.JSON(http.StatusOK, gin.H{"guests": guests, "count": len(guests)})
+	c.JSON(http.StatusOK, gin.H{
+		"guests":       list.Guests,
+		"count":        len(list.Guests),
+		"degraded":     list.Degraded,
+		"stale_reason": list.StaleReason,
+	})
 }
 
 // storage serves storage pool usage.
@@ -159,11 +167,18 @@ func (h *Handler) storage(c *gin.Context) {
 	}
 
 	if pools == nil {
-		pools = []proxmox.StorageDTO{}
+		pools = &proxmox.StorageList{}
+	}
+	if pools.Storage == nil {
+		pools.Storage = []proxmox.StorageDTO{}
 	}
 
 	setCacheHeader(c, hit)
-	c.JSON(http.StatusOK, gin.H{"storage": pools})
+	c.JSON(http.StatusOK, gin.H{
+		"storage":      pools.Storage,
+		"degraded":     pools.Degraded,
+		"stale_reason": pools.StaleReason,
+	})
 }
 
 // cached is the read-through helper shared by every telemetry route.

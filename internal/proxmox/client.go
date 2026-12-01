@@ -115,7 +115,10 @@ func (c *Client) GetNodeStatus(ctx context.Context) (*NodeStatusDTO, error) {
 	body, err := c.get(ctx, endpoint)
 	if err != nil {
 		log.Printf("[PVE API WARN] Failed to reach Proxmox, falling back to mock: %v", err)
-		return GetMockNodeStatus(c.cfg.PVENode), nil
+		mock := GetMockNodeStatus(c.cfg.PVENode)
+		mock.Degraded = true
+		mock.StaleReason = "Proxmox API unreachable; showing mock telemetry"
+		return mock, nil
 	}
 
 	var raw struct {
@@ -166,42 +169,46 @@ func (c *Client) GetNodeStatus(ctx context.Context) (*NodeStatusDTO, error) {
 	}, nil
 }
 
-// GetGuests queries both LXC containers and QEMU VMs and unifies them
-func (c *Client) GetGuests(ctx context.Context) ([]GuestDTO, error) {
+// GetGuests queries both LXC containers and QEMU VMs and unifies them.
+// A partial failure returns what it could read and marks the list degraded.
+func (c *Client) GetGuests(ctx context.Context) (*GuestList, error) {
 	if c.cfg.DemoMode {
-		return GetMockGuests(), nil
+		return &GuestList{Guests: GetMockGuests()}, nil
 	}
 
-	var guests []GuestDTO
+	list := &GuestList{}
 
-	// 1. Fetch LXC containers
-	lxcEndpoint := fmt.Sprintf("/api2/json/nodes/%s/lxc", c.cfg.PVENode)
-	lxcBody, err := c.get(ctx, lxcEndpoint)
-	if err != nil {
-		log.Printf("[PVE API WARN] Failed to get LXC, fallback to mock: %v", err)
-		return GetMockGuests(), nil
+	type guestRaw struct {
+		VMID    int     `json:"vmid"`
+		Name    string  `json:"name"`
+		Status  string  `json:"status"`
+		CPU     float64 `json:"cpu"`
+		CPUs    int     `json:"cpus"`
+		Mem     uint64  `json:"mem"`
+		MaxMem  uint64  `json:"maxmem"`
+		Disk    uint64  `json:"disk"`
+		MaxDisk uint64  `json:"maxdisk"`
+		Uptime  int64   `json:"uptime"`
 	}
 
-	var lxcResponse struct {
-		Data []struct {
-			VMID    int     `json:"vmid"`
-			Name    string  `json:"name"`
-			Status  string  `json:"status"`
-			CPU     float64 `json:"cpu"`
-			CPUs    int     `json:"cpus"`
-			Mem     uint64  `json:"mem"`
-			MaxMem  uint64  `json:"maxmem"`
-			Disk    uint64  `json:"disk"`
-			MaxDisk uint64  `json:"maxdisk"`
-			Uptime  int64   `json:"uptime"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(lxcBody, &lxcResponse); err == nil {
-		for _, g := range lxcResponse.Data {
-			guests = append(guests, GuestDTO{
+	collect := func(guestType, endpoint string) error {
+		body, err := c.get(ctx, endpoint)
+		if err != nil {
+			return err
+		}
+
+		var response struct {
+			Data []guestRaw `json:"data"`
+		}
+		if err := json.Unmarshal(body, &response); err != nil {
+			return fmt.Errorf("failed to unmarshal %s guests: %w", guestType, err)
+		}
+
+		for _, g := range response.Data {
+			list.Guests = append(list.Guests, GuestDTO{
 				VMID:      g.VMID,
 				Name:      g.Name,
-				Type:      "lxc",
+				Type:      guestType,
 				Status:    g.Status,
 				CPU:       g.CPU * 100.0,
 				MaxCPU:    g.CPUs,
@@ -212,59 +219,56 @@ func (c *Client) GetGuests(ctx context.Context) ([]GuestDTO, error) {
 				Uptime:    g.Uptime,
 			})
 		}
+		return nil
 	}
 
-	// 2. Fetch QEMU Virtual Machines
-	qemuEndpoint := fmt.Sprintf("/api2/json/nodes/%s/qemu", c.cfg.PVENode)
-	qemuBody, err := c.get(ctx, qemuEndpoint)
-	if err == nil {
-		var qemuResponse struct {
-			Data []struct {
-				VMID    int     `json:"vmid"`
-				Name    string  `json:"name"`
-				Status  string  `json:"status"`
-				CPU     float64 `json:"cpu"`
-				CPUs    int     `json:"cpus"`
-				Mem     uint64  `json:"mem"`
-				MaxMem  uint64  `json:"maxmem"`
-				Disk    uint64  `json:"disk"`
-				MaxDisk uint64  `json:"maxdisk"`
-				Uptime  int64   `json:"uptime"`
-			} `json:"data"`
+	lxcErr := collect("lxc", fmt.Sprintf("/api2/json/nodes/%s/lxc", c.cfg.PVENode))
+	qemuErr := collect("qemu", fmt.Sprintf("/api2/json/nodes/%s/qemu", c.cfg.PVENode))
+
+	switch {
+	case lxcErr != nil && qemuErr != nil:
+		// Nothing readable: keep the dashboard alive, but never pretend this is
+		// live data.
+		log.Printf("[PVE API WARN] guest lists unavailable (lxc: %v, qemu: %v)", lxcErr, qemuErr)
+		return &GuestList{
+			Guests:      GetMockGuests(),
+			Degraded:    true,
+			StaleReason: "Proxmox guest lists unreachable; showing mock telemetry",
+		}, nil
+
+	case lxcErr != nil || qemuErr != nil:
+		// Partial read: a list with only LXC guests would otherwise look complete.
+		reason := "partial guest list: LXC unavailable"
+		if lxcErr == nil {
+			reason = "partial guest list: QEMU unavailable"
 		}
-		if err := json.Unmarshal(qemuBody, &qemuResponse); err == nil {
-			for _, g := range qemuResponse.Data {
-				guests = append(guests, GuestDTO{
-					VMID:      g.VMID,
-					Name:      g.Name,
-					Type:      "qemu",
-					Status:    g.Status,
-					CPU:       g.CPU * 100.0,
-					MaxCPU:    g.CPUs,
-					MemUsed:   g.Mem,
-					MemTotal:  g.MaxMem,
-					DiskUsed:  g.Disk,
-					DiskTotal: g.MaxDisk,
-					Uptime:    g.Uptime,
-				})
-			}
-		}
+		log.Printf("[PVE API WARN] %s (lxc: %v, qemu: %v)", reason, lxcErr, qemuErr)
+		list.Degraded = true
+		list.StaleReason = reason
 	}
 
-	return guests, nil
+	if list.Guests == nil {
+		list.Guests = []GuestDTO{}
+	}
+
+	return list, nil
 }
 
-// GetStorage fetches storage pool status
-func (c *Client) GetStorage(ctx context.Context) ([]StorageDTO, error) {
+// GetStorage fetches storage pool status.
+func (c *Client) GetStorage(ctx context.Context) (*StorageList, error) {
 	if c.cfg.DemoMode {
-		return GetMockStorage(), nil
+		return &StorageList{Storage: GetMockStorage()}, nil
 	}
 
 	endpoint := fmt.Sprintf("/api2/json/nodes/%s/storage", c.cfg.PVENode)
 	body, err := c.get(ctx, endpoint)
 	if err != nil {
 		log.Printf("[PVE API WARN] Failed to get storage, fallback to mock: %v", err)
-		return GetMockStorage(), nil
+		return &StorageList{
+			Storage:     GetMockStorage(),
+			Degraded:    true,
+			StaleReason: "Proxmox storage API unreachable; showing mock telemetry",
+		}, nil
 	}
 
 	var raw struct {
@@ -299,7 +303,7 @@ func (c *Client) GetStorage(ctx context.Context) ([]StorageDTO, error) {
 		})
 	}
 
-	return storageList, nil
+	return &StorageList{Storage: storageList}, nil
 }
 
 // ExecutePowerAction issues power state commands (start, stop, reboot, shutdown)

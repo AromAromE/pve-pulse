@@ -76,6 +76,12 @@ export default function App() {
 
   const offline = status.isError && !status.isPending
 
+  // Any telemetry endpoint can fall back to mock data when Proxmox misbehaves.
+  // Say so loudly: this is a monitoring tool, fabricated numbers are a bug.
+  const degraded = Boolean(status.data?.degraded || guests.data?.degraded || storage.data?.degraded)
+  const staleReason =
+    status.data?.stale_reason ?? guests.data?.stale_reason ?? storage.data?.stale_reason ?? ''
+
   return (
     <div className="min-h-full">
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/80 backdrop-blur">
@@ -110,6 +116,13 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-6xl space-y-4 px-4 py-5">
+        {degraded && (
+          <div className="rounded-lg border border-amber-900/60 bg-amber-500/10 px-3 py-2 text-sm text-amber-200">
+            <strong className="font-semibold">Live data unavailable.</strong> Showing fallback telemetry, numbers may be
+            fabricated.{staleReason ? ` ${staleReason}` : ''}
+          </div>
+        )}
+
         {offline && (
           <div className="rounded-lg border border-rose-900/60 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
             Cannot reach the API:{' '}

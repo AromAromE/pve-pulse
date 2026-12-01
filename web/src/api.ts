@@ -10,6 +10,8 @@ export type NodeStatus = {
   swap_used_bytes: number
   swap_total_bytes: number
   load_average: number[]
+  degraded: boolean
+  stale_reason?: string
 }
 
 export type GuestType = 'lxc' | 'qemu'
@@ -47,6 +49,19 @@ export type CronState = {
   message: string
   overdue: boolean
   overdue_after_seconds: number
+}
+
+export type GuestList = {
+  guests: Guest[]
+  count: number
+  degraded: boolean
+  stale_reason?: string
+}
+
+export type StorageList = {
+  storage: Storage[]
+  degraded: boolean
+  stale_reason?: string
 }
 
 export type Health = {
@@ -112,8 +127,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   status: () => request<NodeStatus>('/node/status'),
-  guests: () => request<{ guests: Guest[]; count: number }>('/node/guests'),
-  storage: () => request<{ storage: Storage[] }>('/node/storage'),
+  guests: () => request<GuestList>('/node/guests'),
+  storage: () => request<StorageList>('/node/storage'),
   cron: () => request<CronState>('/cron/hermes'),
   trigger: () => request<{ triggered: boolean; upstream_code: number }>('/cron/hermes/trigger', { method: 'POST' }),
   power: (type: GuestType, vmid: number, action: PowerAction) =>

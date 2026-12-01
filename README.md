@@ -52,11 +52,13 @@ look in RAM, call Proxmox on a miss, store only successful results. When you sen
 command, the guest cache entry is deleted immediately. Waiting for the TTL would mean the
 dashboard shows `running` for four seconds after you clicked stop.
 
-**A client that fails soft.** The Proxmox client has an 8 second timeout, connection
-pooling, and `InsecureSkipVerify` enabled by default for the self-signed certificate. If
-Proxmox is unreachable, it logs a warning and returns mock data instead of taking the
-dashboard down. That is a deliberate trade-off: the UI stays useful, but a fake number can
-look real, which is why demo mode shows a badge.
+**A client that fails soft, and says so.** The Proxmox client has an 8 second timeout,
+connection pooling, and `InsecureSkipVerify` enabled by default for the self-signed
+certificate. If Proxmox is unreachable, it logs a warning and returns fallback data
+instead of taking the dashboard down. That is only defensible because the payload carries
+`degraded: true` and a `stale_reason`, and the dashboard shows an amber banner. A
+monitoring tool that silently serves fabricated numbers is worse than one that shows an
+error.
 
 **One token, not a user system.** `API_TOKEN` is compared in constant time and required on
 every `/api/v1` route. `/healthz` stays public so Docker can check it. Everyone shares the
@@ -143,6 +145,11 @@ Everything except `/healthz` lives under `/api/v1`.
 
 Telemetry responses include `X-Cache: HIT` or `MISS`. If the header always says `HIT` but
 the CPU number never changes, the cache is working and the mock is not.
+
+They also include `degraded` and, when true, a `stale_reason`. `degraded: true` means the
+values did not come from Proxmox: the upstream call failed and the client fell back to
+fallback data so the dashboard would not go blank. `DEMO_MODE=true` is different, that is
+an intentional simulation and does not set `degraded`.
 
 ```bash
 TOKEN=...
