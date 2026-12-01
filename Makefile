@@ -6,7 +6,8 @@ help: ## show this help
 web: ## install deps and build the dashboard into internal/webui/dist
 	cd web && npm ci && npm run build
 
-build-web: ## rebuild the dashboard using the existing node_modules
+build-web: ## rebuild the dashboard, installing deps only when missing
+	@test -d web/node_modules || (cd web && npm ci)
 	cd web && npm run build
 
 demo: build-web ## run with mock telemetry and the embedded dashboard
