@@ -5,9 +5,9 @@
 A small Go service with a React dashboard that shows what my Proxmox VE box is doing and
 lets me start or stop containers from a browser.
 
-I built it to learn Go properly. Not another CRUD API: this one has a hand-written TTL
-cache, a dead-man's switch for a cron job, bearer auth, a multi-stage Docker build, and
-the dashboard compiled into the same binary as the API.
+I built it to learn Go properly. Not another CRUD API: this one has a TTL cache, a
+dead-man's switch for a cron job, bearer auth, a multi-stage Docker build, and the
+dashboard compiled into the same binary as the API.
 
 It runs on a single LXC container on my homelab. No nginx, no second container, no
 database.
@@ -222,13 +222,9 @@ runs the race detector on Ubuntu.
 - **Energy estimation is a backlog item.** Proxmox does not expose power draw; it would need
   RAPL on the host, a smart plug, or a rough model from CPU load.
 
-## Why build this
+## Why this shape
 
-I wanted a project where the hard parts are real: a cache that can serve stale data, a
-write path that has to invalidate it, an async API that lies if you return `200`, and a
-deployment that is one file instead of a diagram. The homelab is the excuse.
-
-The notes I kept while building it live in my Obsidian vault. The short version is that
-most of the learning happened where the code met reality: permission errors from a token
-that looked correctly configured, a `404` with a valid HTML body, and charts that stayed
-empty until I sampled by poll instead of by value change.
+Most of the interesting constraints came from the deployment, not the API: a cache that can
+serve stale data, a write path that has to invalidate it, an async call that would lie if it
+returned `200`, and a service that has to fit on one small container. The homelab is the
+excuse to build it.
